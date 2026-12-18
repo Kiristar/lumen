@@ -168,9 +168,11 @@ details.help[open] summary::after{content:"－"}
 .bar{margin-top:clamp(14px,2.2vh,24px);height:5px;border-radius:9px;background:var(--faint);overflow:hidden}
 .bar i{display:block;height:100%;transform-origin:0 50%;transform:scaleX(0);background:rgb(var(--ink-rgb));opacity:.92;border-radius:inherit}
 .times{display:flex;justify-content:space-between;margin-top:9px;font-size:13px;font-weight:700;color:var(--muted);font-variant-numeric:tabular-nums}
-.src{margin-top:12px;font-size:12px;font-weight:700;letter-spacing:.05em;color:var(--muted);opacity:.75;display:flex;align-items:center;gap:8px}
+.src{margin-top:12px;font-size:12px;font-weight:700;letter-spacing:.05em;color:var(--muted);opacity:.75;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .src .off{display:none;color:var(--danger)}
+.src .syncing{display:none;color:var(--accent)}
 .net-off .src .off{display:inline}
+.net-syncing:not(.net-off) .src .syncing{display:inline}
 .paused-chip{display:none;align-items:center;gap:8px;font-size:13px;font-weight:800;letter-spacing:.08em;color:var(--muted)}
 .paused .paused-chip{display:inline-flex}
 
@@ -358,7 +360,7 @@ details.help[open] summary::after{content:"－"}
         <div class="np-artist" id="npArtist"></div>
         <div class="bar"><i id="bar"></i></div>
         <div class="times"><span id="tCur">0:00</span><span class="paused-chip">已暫停</span><span id="tDur">0:00</span></div>
-        <div class="src"><span class="off">● 離線中</span><span id="srcLabel"></span></div>
+        <div class="src"><span class="off">● 離線中</span><span class="syncing">○ 同步確認中</span><span id="srcLabel"></span></div>
       </div>
     </aside>
     <section class="ly" id="ly">
@@ -401,9 +403,17 @@ details.help[open] summary::after{content:"－"}
 /* ════════════════ 設定 ════════════════ */
 // 可選：直接填入你的 Spotify Client ID，手機配對時就不用再貼一次。
 const DEFAULT_CLIENT_ID = '6ab8d56849514716861bdec3739bc590';
+// 可選：填入你部署的 Cloudflare Worker 歌詞代理網址（例如 'https://lumen-lyrics-proxy.<你的帳號>.workers.dev'）
+const DEFAULT_LYRICS_PROXY = 'https://lumen-lyrics-proxy.syl-dev.workers.dev';
+// 注意：公開 repo 請保持空字串，若有設定 ACCESS_KEY 請改在車機「設定」面板輸入（只存於瀏覽器本機 localStorage）
+const DEFAULT_LYRICS_KEY = '';
 const SCOPES = 'user-read-currently-playing user-read-playback-state user-modify-playback-state';
 const NTFY = 'https://ntfy.sh';
 const LRCLIB = 'https://lrclib.net/api';
+const EMPTY_GRACE_PLAYING_MS = 15000;
+const EMPTY_GRACE_PAUSED_MS = 8000;
+const EMPTY_MIN_STREAK_PLAYING = 5;
+const EMPTY_MIN_STREAK_PAUSED = 3;
 const QR_LIBS = ['https://cdn.jsdelivr.net/npm/qrcode-generator@2.0.4/dist/qrcode.js', 'https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js'];
 const OPENCC_LIBS = ['https://cdn.jsdelivr.net/npm/opencc-js@1.4.2/dist/umd/cn2t.js'];
 const REDIRECT_URI = location.origin + location.pathname.replace(/index\.html?$/i, '');
@@ -452,8 +462,10 @@ function copyText(text) {
 }
 
 /* ════════════════ 偏好設定 ════════════════ */
-const PREF_DEFAULT = { layout: 'classic', size: 'm', zh: 'auto', quality: 'auto', theme: 'dark', offset: 0, trans: true };
+const PREF_DEFAULT = { layout: 'classic', size: 'm', zh: 'auto', quality: 'auto', theme: 'dark', offset: 0, trans: true, proxyUrl: '', proxyKey: '' };
 const prefs = Object.assign({}, PREF_DEFAULT, store.get('prefs', {}));
+const lyricsProxyUrl = () => (prefs.proxyUrl || DEFAULT_LYRICS_PROXY || '').trim().replace(/\/+$/, '');
+const lyricsProxyKey = () => (prefs.proxyKey || DEFAULT_LYRICS_KEY || '').trim();
 let autoEco = false;
 const isLight = () => prefs.theme === 'light' || (prefs.theme === 'auto' && matchMedia('(prefers-color-scheme: light)').matches);
 function savePrefs() { store.set('prefs', prefs); applyPrefs(); }
@@ -680,6 +692,7 @@ async function token() {
 }
 function logout(msg) {
   store.del('auth'); auth = null; clearTimeout(pollTimer);
+  resetEmptyGrace();
   pb.reset(); LV.state('idle');
   if (msg) toast(msg, 4500);
   showSetup();
@@ -698,20 +711,26 @@ async function sp(path, { method = 'GET', query, retry = true } = {}) {
     let reason = ''; try { reason = (await res.json())?.error?.reason || ''; } catch {}
     const e = new Error('rate'); e.rate = true; e.reason = reason; throw e;
   }
-  if (res.status === 204 || res.status === 202) return null;
+  if (res.status === 202) return { _accepted: true };
+  if (res.status === 204) return null;
   const txt = await res.text(); let j = null; try { j = txt ? JSON.parse(txt) : null; } catch {}
   if (!res.ok) { const e = new Error(j?.error?.message || 'HTTP ' + res.status); e.status = res.status; e.reason = j?.error?.reason; throw e; }
   return j;
 }
 
-/* ════════════════ 播放狀態 + 本地時鐘插值 ════════════════ */
+/* ════════════════ 播放狀態 + 本地時鐘插值 + 防短暫閃退寬限期 ════════════════ */
 const pb = {
   key: undefined, item: null, type: null, playing: false, progress: 0, at: 0, duration: 0,
   reset() { this.key = undefined; this.item = null; this.type = null; this.playing = false; this.progress = 0; this.at = 0; this.duration = 0; },
 };
+let emptyStreak = 0, emptySince = 0;
+function resetEmptyGrace() { emptyStreak = 0; emptySince = 0; setSyncing(false); }
 function pos(now = performance.now()) {
   const p = pb.playing ? pb.progress + (now - pb.at) : pb.progress;
   return clamp(p, 0, pb.duration || Infinity);
+}
+function isValidPlayback(j) {
+  return !!(j && (j.item || j.currently_playing_type === 'ad'));
 }
 function applyPlayback(j, half, now) {
   const item = j?.item || null;
@@ -731,6 +750,35 @@ function applyPlayback(j, half, now) {
   if (playing !== pb.playing) { pb.playing = playing; onPlayState(); }
 }
 
+/**
+ * Evaluates a poll response against the anti-dropout grace state machine.
+ * Returns the delay in ms for the next poll.
+ */
+function handleEmptyPlayback(now) {
+  if (!pb.item) {
+    resetEmptyGrace();
+    applyPlayback(null, 0, now);
+    return nextDelay(now);
+  }
+  emptyStreak++;
+  if (emptyStreak === 1) emptySince = now;
+  const elapsed = now - emptySince;
+  const rawPos = pb.playing ? pb.progress + (now - pb.at) : pb.progress;
+  const pastTrackEnd = pb.duration > 0 && rawPos > pb.duration + 12000;
+  const needStreak = pb.playing ? (pastTrackEnd ? 3 : EMPTY_MIN_STREAK_PLAYING) : EMPTY_MIN_STREAK_PAUSED;
+  const needMs = pb.playing ? (pastTrackEnd ? 6000 : EMPTY_GRACE_PLAYING_MS) : EMPTY_GRACE_PAUSED_MS;
+
+  if (emptyStreak < needStreak || elapsed < needMs) {
+    // Hold current track & continue local clock interpolation while confirming quickly
+    setSyncing(true);
+    return (pb.duration && rawPos >= pb.duration - 1000) ? 1200 : 2000;
+  }
+
+  resetEmptyGrace();
+  applyPlayback(null, 0, now);
+  return nextDelay(now);
+}
+
 let pollTimer = 0, pollBusy = false, failCount = 0;
 function schedulePoll(ms) { clearTimeout(pollTimer); pollTimer = setTimeout(poll, ms); }
 async function poll() {
@@ -739,11 +787,40 @@ async function poll() {
   let next = 3000;
   try {
     const t0 = performance.now();
-    const j = await sp('/me/player/currently-playing', { query: { additional_types: 'episode' } });
-    const t1 = performance.now();
+    let j = await sp('/me/player/currently-playing', { query: { additional_types: 'episode' } });
+    let t1 = performance.now();
     failCount = 0; setOnline(true);
-    applyPlayback(j, (t1 - t0) / 2, t1);
-    next = nextDelay();
+
+    if (j?._accepted) {
+      // HTTP 202 Accepted: server is still processing; keep current state and re-check shortly
+      setSyncing(!!pb.item);
+      next = 1500;
+    } else if (isValidPlayback(j)) {
+      resetEmptyGrace();
+      applyPlayback(j, (t1 - t0) / 2, t1);
+      next = nextDelay(t1);
+    } else if (pb.item && (emptyStreak === 0 || emptyStreak === 2)) {
+      // Secondary verification via /me/player (already covered by user-read-playback-state scope)
+      let verified = null;
+      try {
+        const vt0 = performance.now();
+        const pj = await sp('/me/player', { query: { additional_types: 'episode' } });
+        t1 = performance.now();
+        if (pj?._accepted) {
+          setSyncing(true);
+          next = 1500;
+          verified = 'accepted';
+        } else if (isValidPlayback(pj)) {
+          resetEmptyGrace();
+          applyPlayback(pj, (t1 - vt0) / 2, t1);
+          next = nextDelay(t1);
+          verified = 'ok';
+        }
+      } catch {}
+      if (!verified) next = handleEmptyPlayback(t1);
+    } else {
+      next = handleEmptyPlayback(t1);
+    }
   } catch (e) {
     if (e.message === 'no-auth' || !auth) { pollBusy = false; return; }
     if (e.rate) { next = Math.max(rateUntil - Date.now(), 5000); if (e.reason === 'QUOTA_EXCEEDED') toast('Spotify API 額度暫時用完，稍後會自動恢復', 6000); }
@@ -751,36 +828,111 @@ async function poll() {
   } finally { pollBusy = false; }
   if (auth && !demo.active) schedulePoll(next);
 }
-function nextDelay() {
+function nextDelay(now = performance.now()) {
   if (!pb.item) return 7000;
   if (!pb.playing) return 4000;
-  const remain = pb.duration - pos();
-  return remain < 3500 ? clamp(remain + 350, 400, 3500) : 3000;
+  const remain = pb.duration - pos(now);
+  return remain < 3500 ? clamp(remain + 800, 700, 3500) : 3000;
 }
 function setOnline(on) { app.classList.toggle('net-off', !on); }
+function setSyncing(on) { app.classList.toggle('net-syncing', !!on); }
 
-/* ════════════════ 歌詞取得（LRCLIB） ════════════════ */
+/* ════════════════ 歌詞取得（代理多來源優先 → LRCLIB 備援） ════════════════ */
 function trackSig(item) {
-  return { id: item.id || item.uri || item.name, name: item.name || '', artists: (item.artists || []).map(a => a.name), album: item.album?.name || '', dur: Math.round((item.duration_ms || 0) / 1000) };
+  return {
+    id: item.id || item.uri || item.name,
+    isrc: item.external_ids?.isrc || '',
+    name: item.name || '',
+    artists: (item.artists || []).map(a => a.name),
+    album: item.album?.name || '',
+    dur: Math.round((item.duration_ms || 0) / 1000),
+  };
 }
 function cleanTitle(s) {
-  const c = s
-    .replace(/\s*[-–—]\s*((\d{4}\s*)?(re-?master(ed)?|live|mono|stereo|single|radio edit|edit|version|mix|from\b|feat\.?|ft\.?|with\b|bonus|acoustic|demo)).*$/i, '')
-    .replace(/\s*[\(\[（【]\s*(feat\.?|ft\.?|with|from|re-?master|live|prod\.?|bonus|explicit|clean|deluxe|acoustic|demo|版|電影|电影|劇|剧)[^\)\]）】]*[\)\]）】]/ig, '')
+  const c = (s || '')
+    .replace(/\s*[-–—]\s*((\d{4}\s*)?(re-?master(ed)?|live|mono|stereo|single|radio edit|edit|version|mix|from\b|feat\.?|ft\.?|with\b|bonus|acoustic|demo|explicit|clean)).*$/i, '')
+    .replace(/\s*[\(\[（【]\s*(feat\.?|ft\.?|with|from|re-?master|live|prod\.?|bonus|explicit|clean|deluxe|acoustic|demo|版|電影|电影|劇|剧|插曲|主題曲|主题曲)[^\)\]）】]*[\)\]）】]/ig, '')
     .trim();
-  return c || s;
+  return c || (s || '');
 }
+const LRCLIB_COVER_RE = /(原唱|翻唱|\bcover\b|钢琴版|鋼琴版|纯音乐|純音樂|伴奏|\bkaraoke\b|卡拉\s*ok|\binstrumental\b|sped\s*up|slowed|nightcore)/i;
 const norm = s => (s || '').toLowerCase().normalize('NFKC').replace(/[\s\p{P}\p{S}]+/gu, '');
+function titleMatchInfo(sigName, recName) {
+  const tn = norm(cleanTitle(sigName)), tnRaw = norm(sigName), rn = norm(cleanTitle(recName)), rnRaw = norm(recName);
+  if (!tn || !rn) return { ok: false, exact: false };
+  if (rn === tn || rnRaw === tnRaw || rn === tnRaw || rnRaw === tn) return { ok: true, exact: true };
+  const shorter = Math.min(tn.length, rn.length), longer = Math.max(tn.length, rn.length);
+  if (shorter >= 2 && (rn.includes(tn) || tn.includes(rn)) && shorter / longer >= 0.55) return { ok: true, exact: false };
+  return { ok: false, exact: false };
+}
+function artistMatchInfo(sigArtists, recArtist) {
+  const ra = norm(recArtist);
+  if (!ra) return { ok: false, exact: false };
+  const parts = (recArtist || '').split(/[/,&、;]+/).map(norm).filter(Boolean);
+  for (const a of sigArtists || []) {
+    const n = norm(a);
+    if (!n) continue;
+    if (ra === n || parts.includes(n)) return { ok: true, exact: true };
+  }
+  for (const a of sigArtists || []) {
+    const n = norm(a);
+    if (n.length >= 3 && (ra.includes(n) || n.includes(ra))) return { ok: true, exact: false };
+  }
+  return { ok: false, exact: false };
+}
 function scoreRec(rec, sig) {
   if (!rec) return -1e9;
-  let sc;
-  if (rec.syncedLyrics) sc = 100; else if (rec.plainLyrics) sc = 30; else if (rec.instrumental) sc = 25; else return -1e9;
-  if (sig.dur && rec.duration) { const d = Math.abs(rec.duration - sig.dur); if (d > 6) return -1e9; sc -= d * 4; }
-  const tn = norm(cleanTitle(sig.name)), rn = norm(rec.trackName);
-  if (rn === tn || rn === norm(sig.name)) sc += 25; else if (rn && tn && (rn.includes(tn) || tn.includes(rn))) sc += 10; else sc -= 30;
-  const ra = norm(rec.artistName);
-  if (sig.artists.some(a => { const n = norm(a); return n && ra && (ra.includes(n) || n.includes(ra)); })) sc += 20; else sc -= 25;
+  const hasSynced = !!rec.syncedLyrics, hasPlain = !!rec.plainLyrics, hasInst = !!rec.instrumental;
+  if (!hasSynced && !hasPlain && !hasInst) return -1e9;
+  if (sig.dur && rec.duration) {
+    const d = Math.abs(rec.duration - sig.dur);
+    if (d > 6) return -1e9;
+  }
+  const qMeta = (sig.name || '') + ' ' + (sig.album || '');
+  const rMeta = (rec.trackName || '') + ' ' + (rec.albumName || '');
+  if (LRCLIB_COVER_RE.test(rMeta) && !LRCLIB_COVER_RE.test(qMeta)) return -1e9;
+
+  const tm = titleMatchInfo(sig.name, rec.trackName);
+  if (!tm.ok) return -1e9;
+  const am = artistMatchInfo(sig.artists, rec.artistName);
+  if (!am.ok) return -1e9;
+
+  let sc = (tm.exact ? 45 : 28) + (am.exact ? 35 : 22);
+  if (sig.dur && rec.duration) sc -= Math.abs(rec.duration - sig.dur) * 4;
+  if (sig.album && rec.albumName && norm(cleanTitle(sig.album)) === norm(cleanTitle(rec.albumName))) sc += 10;
+  if (hasSynced) sc += 40; else if (hasPlain) sc += 12; else sc += 8;
   return sc;
+}
+async function fetchFromProxy(sig, { nocache = false } = {}) {
+  const base = lyricsProxyUrl();
+  if (!base) return null;
+  const q = new URLSearchParams({ track: sig.name, artist: sig.artists[0] || '', artists: sig.artists.join('|') });
+  if (sig.album) q.set('album', sig.album);
+  if (sig.dur) q.set('duration', String(sig.dur));
+  if (sig.isrc) q.set('isrc', sig.isrc);
+  if (sig.id) q.set('trackId', sig.id);
+  if (nocache) q.set('nocache', '1');
+  const headers = {};
+  const key = lyricsProxyKey();
+  if (key) headers['X-Lumen-Key'] = key;
+  const ctrl = new AbortController(), to = setTimeout(() => ctrl.abort(), 8500);
+  try {
+    const res = await fetch(`${base}/lyrics?${q}`, { headers, signal: ctrl.signal });
+    if (!res.ok) throw new Error('proxy ' + res.status);
+    const j = await res.json();
+    if (!j || j.source === 'none') return { none: true, ok: true };
+    return {
+      ok: true,
+      synced: j.synced || null,
+      plain: j.plain || null,
+      instrumental: !j.synced && !j.plain && !!j.instrumental,
+      source: j.source || 'proxy',
+      sourceLabel: j.sourceLabel || '歌詞代理',
+      at: Date.now(),
+    };
+  } catch {
+    return { error: true, ok: false };
+  } finally { clearTimeout(to); }
 }
 async function lrclib(path, params) {
   const url = LRCLIB + path + '?' + new URLSearchParams(params);
@@ -794,7 +946,7 @@ async function lrclib(path, params) {
     return await res.json();
   } finally { clearTimeout(to); }
 }
-async function findLyrics(sig) {
+async function findLyricsLRCLIB(sig) {
   let best = null, bestScore = -1e9, okCalls = 0;
   const consider = rec => { const s = scoreRec(rec, sig); if (s > bestScore) { bestScore = s; best = rec; } };
   const tryCall = async (path, params) => { try { const r = await lrclib(path, params); okCalls++; return r; } catch { return null; } };
@@ -802,29 +954,66 @@ async function findLyrics(sig) {
   const base = { track_name: sig.name, artist_name: artist, album_name: sig.album, duration: sig.dur };
   consider(await tryCall('/get', base));
   if (!best?.syncedLyrics && clean !== sig.name) consider(await tryCall('/get', { ...base, track_name: clean }));
-  if (!best?.syncedLyrics || bestScore < 60) for (const r of (await tryCall('/search', { track_name: clean, artist_name: artist })) || []) consider(r);
-  if (!best?.syncedLyrics) for (const r of (await tryCall('/search', { q: clean + ' ' + artist })) || []) consider(r);
+  if (!best?.syncedLyrics || bestScore < 95) for (const r of (await tryCall('/search', { track_name: clean, artist_name: artist })) || []) consider(r);
+  if (!best?.syncedLyrics && artist) for (const r of (await tryCall('/search', { q: clean + ' ' + artist })) || []) consider(r);
   if (!okCalls) return { error: true };
-  if (bestScore < 40 || !best) return { none: true, at: Date.now() };
-  return { synced: best.syncedLyrics || null, plain: best.plainLyrics || null, instrumental: !best.syncedLyrics && !best.plainLyrics && !!best.instrumental, at: Date.now() };
+  if (bestScore < 55 || !best) return { none: true, at: Date.now() };
+  return {
+    synced: best.syncedLyrics || null,
+    plain: best.plainLyrics || null,
+    instrumental: !best.syncedLyrics && !best.plainLyrics && !!best.instrumental,
+    source: 'lrclib',
+    sourceLabel: 'LRCLIB',
+    at: Date.now(),
+  };
+}
+async function findLyrics(sig, opts = {}) {
+  let proxyPlain = null, proxyOk = false;
+  if (lyricsProxyUrl()) {
+    const pr = await fetchFromProxy(sig, opts);
+    if (pr?.ok) {
+      proxyOk = true;
+      if (pr.synced || pr.instrumental) return pr;
+      if (pr.plain) proxyPlain = pr;
+    }
+  }
+  const lr = await findLyricsLRCLIB(sig);
+  if (lr.synced) return lr;
+  if (proxyPlain) return proxyPlain;
+  if (lr.plain || lr.instrumental) return lr;
+  if (lr.error && !proxyOk) return { error: true };
+  return { none: true, at: Date.now() };
 }
 const memCache = new Map();
 const lyStore = {
-  idx: store.get('lyidx', []),
-  get(id) { const r = store.get('ly.' + id, null); if (r?.none && Date.now() - (r.at || 0) > 3 * 864e5) return null; return r; },
+  idx: store.get('lyidx2', []),
+  get(id) { const r = store.get('ly2.' + id, null); if (r?.none && Date.now() - (r.at || 0) > 3 * 864e5) return null; return r; },
   put(id, r) {
-    store.set('ly.' + id, r);
+    store.set('ly2.' + id, r);
     this.idx = this.idx.filter(x => x !== id); this.idx.push(id);
-    while (this.idx.length > 60) store.del('ly.' + this.idx.shift());
-    store.set('lyidx', this.idx);
+    while (this.idx.length > 60) store.del('ly2.' + this.idx.shift());
+    store.set('lyidx2', this.idx);
+  },
+  del(id) {
+    store.del('ly2.' + id);
+    this.idx = this.idx.filter(x => x !== id);
+    store.set('lyidx2', this.idx);
+    memCache.delete(id);
+  },
+  clearAll() {
+    for (const id of this.idx) store.del('ly2.' + id);
+    this.idx = [];
+    store.set('lyidx2', []);
+    memCache.clear();
   },
 };
-function getLyrics(sig) {
-  if (sig.id === DEMO_ID) return Promise.resolve({ synced: DEMO_LRC });
+function getLyrics(sig, opts = {}) {
+  if (sig.id === DEMO_ID) return Promise.resolve({ synced: DEMO_LRC, source: 'demo', sourceLabel: 'Lumen 示範' });
+  if (opts.force) lyStore.del(sig.id);
   if (memCache.has(sig.id)) return memCache.get(sig.id);
   const saved = lyStore.get(sig.id);
   if (saved) { const p = Promise.resolve(saved); memCache.set(sig.id, p); return p; }
-  const p = findLyrics(sig).then(r => { if (r.error) memCache.delete(sig.id); else lyStore.put(sig.id, r); return r; });
+  const p = findLyrics(sig, { nocache: !!opts.force }).then(r => { if (r.error) memCache.delete(sig.id); else lyStore.put(sig.id, r); return r; });
   memCache.set(sig.id, p);
   return p;
 }
@@ -951,8 +1140,8 @@ const LV = {
   enter() { const ly = $('#ly'); ly.classList.remove('enter'); void ly.offsetWidth; ly.classList.add('enter'); },
   clear() { this.items = []; this.active = -1; this.track.replaceChildren(); this.track.style.transform = ''; this.plainY = null; },
 
-  set(model) {
-    this.clear(); this.mode = 'synced';
+  set(model, srcLabel) {
+    this.clear(); this.mode = 'synced'; this.srcLabel = srcLabel || 'LRCLIB';
     const frag = document.createDocumentFragment();
     model.items.forEach((it, idx) => {
       let node;
@@ -971,8 +1160,8 @@ const LV = {
     this.show('synced'); this.relayout(true); this.enter();
   },
 
-  setPlain(text) {
-    this.clear(); this.mode = 'plain';
+  setPlain(text, srcLabel) {
+    this.clear(); this.mode = 'plain'; this.srcLabel = srcLabel || 'LRCLIB';
     const frag = document.createDocumentFragment();
     for (const s of text.split(/\r?\n/).map(x => x.trim())) frag.append(s ? el('div', 'item line plain', s) : el('div', 'item line blank'));
     this.track.append(frag);
@@ -1005,7 +1194,8 @@ const LV = {
     app.dataset.ly = kind;
     const lyr = kind === 'synced' || kind === 'plain';
     this.view.hidden = !lyr; this.stateBox.hidden = lyr || kind === 'idle';
-    $('#srcLabel').textContent = kind === 'synced' ? 'LRCLIB · 同步歌詞' : kind === 'plain' ? 'LRCLIB · 未同步歌詞' : '';
+    const src = this.srcLabel || 'LRCLIB';
+    $('#srcLabel').textContent = kind === 'synced' ? `${src} · 同步歌詞` : kind === 'plain' ? `${src} · 未同步歌詞` : '';
   },
 
   relayout(instant) {
@@ -1096,10 +1286,10 @@ function onTrackChange() {
   if (pb.type === 'episode') { LV.state('episode', { name: pb.item.name, artists: [pb.item.show?.name || ''] }); return; }
   loadLyricsFor(pb.item);
 }
-async function loadLyricsFor(item) {
+async function loadLyricsFor(item, opts = {}) {
   const my = ++lyToken, sig = trackSig(item);
   LV.state('loading', sig);
-  const r = await getLyrics(sig).catch(() => ({ error: true }));
+  const r = await getLyrics(sig, opts).catch(() => ({ error: true }));
   if (my !== lyToken) return;
   if (r.error) { LV.state('error', sig); return; }
   lastResult = r; lastSig = sig;
@@ -1108,12 +1298,13 @@ async function loadLyricsFor(item) {
 }
 async function present(r, sig, my) {
   const conv = async txt => { if (prefs.zh === 'auto' && looksSimplified(txt)) { try { return await toTrad(txt); } catch {} } return txt; };
+  const label = r.sourceLabel || (r.source === 'demo' ? 'Lumen 示範' : 'LRCLIB');
   if (r.synced) {
     const txt = await conv(r.synced); if (my !== lyToken) return;
     const model = buildModel(parseLRC(txt), pb.duration);
-    if (model.items.length) { LV.set(model); return; }
+    if (model.items.length) { LV.set(model, label); return; }
   }
-  if (r.plain) { const txt = await conv(r.plain); if (my !== lyToken) return; LV.setPlain(txt); return; }
+  if (r.plain) { const txt = await conv(r.plain); if (my !== lyToken) return; LV.setPlain(txt, label); return; }
   LV.state(r.instrumental ? 'instrumental' : 'none', sig);
 }
 function represent() { if (lastResult && lastSig && pb.item && trackSig(pb.item).id === lastSig.id) present(lastResult, lastSig, lyToken); }
@@ -1366,13 +1557,50 @@ function openSettings() {
   const mk = (txt, dv) => { const x = el('button', 'btn', txt); x.onclick = () => { prefs.offset = dv === 0 ? 0 : clamp(prefs.offset + dv, -5000, 5000); store.set('prefs', prefs); upd(); updateOffsetLabel(); }; return x; };
   upd(); offRow.append(mk('延後', -200), out, mk('提前', 200), mk('歸零', 0));
   off.append(el('label', null, '歌詞時間微調'), offRow); b.append(off);
+  const px = el('div', 'opt');
+  px.append(el('label', null, '歌詞代理（多來源優先，查無才退回 LRCLIB）'));
+  const pf = el('label', 'field'); pf.style.marginTop = '8px';
+  const pUrl = el('input'); pUrl.value = prefs.proxyUrl || DEFAULT_LYRICS_PROXY || '';
+  pUrl.placeholder = 'https://你的-worker.workers.dev'; pUrl.autocomplete = 'off'; pUrl.spellcheck = false;
+  pf.append(el('span', null, 'Worker 網址'), pUrl);
+  const kf = el('label', 'field'); kf.style.marginTop = '10px';
+  const pKey = el('input'); pKey.type = 'password'; pKey.value = prefs.proxyKey || DEFAULT_LYRICS_KEY || '';
+  pKey.placeholder = '選填（若 Worker 有設定 ACCESS_KEY）'; pKey.autocomplete = 'off'; pKey.spellcheck = false;
+  kf.append(el('span', null, '存取金鑰（選填）'), pKey);
+  const pxRow = el('div', 'row'); pxRow.style.marginTop = '12px';
+  const btnSavePx = el('button', 'btn primary', '儲存並測試');
+  btnSavePx.onclick = async () => {
+    const u = pUrl.value.trim().replace(/\/+$/, '');
+    if (u && !/^https?:\/\//i.test(u)) { pf.classList.add('bad'); toast('請輸入含 https:// 的完整網址'); return; }
+    pf.classList.remove('bad');
+    prefs.proxyUrl = u; prefs.proxyKey = pKey.value.trim(); savePrefs();
+    lyStore.clearAll();
+    if (!u) { toast('已清空代理網址，將直接使用 LRCLIB'); if (pb.item && pb.type === 'track') loadLyricsFor(pb.item, { force: true }); return; }
+    btnSavePx.disabled = true; btnSavePx.textContent = '測試中…';
+    try {
+      const r = await fetch(u + '/health');
+      const j = await r.json();
+      if (r.ok && j?.ok) toast('代理連線成功：' + (j.providers || []).join(' / '), 3800);
+      else toast('代理已儲存，但健康檢查異常（HTTP ' + r.status + '）', 4000);
+    } catch { toast('代理已儲存，但目前無法連線', 4000); }
+    finally { btnSavePx.disabled = false; btnSavePx.textContent = '儲存並測試'; }
+    if (pb.item && pb.type === 'track') loadLyricsFor(pb.item, { force: true });
+  };
+  pxRow.append(btnSavePx);
+  if (pb.item && pb.type === 'track' && !demo.active) {
+    const btnRefetch = el('button', 'btn', '重抓此曲歌詞');
+    btnRefetch.onclick = () => { closeSheet(); loadLyricsFor(pb.item, { force: true }); toast('正在重新搜尋歌詞…'); };
+    pxRow.append(btnRefetch);
+  }
+  px.append(pf, kf, pxRow); b.append(px);
+
   const acc = el('div', 'opt'), accRow = el('div', 'row');
   acc.append(el('label', null, 'Spotify'));
   if (auth && !demo.active) { const x = el('button', 'btn', '登出'); x.onclick = () => { closeSheet(); logout('已登出'); }; accRow.append(x); }
   else { const x = el('button', 'btn spotify', '連接 Spotify'); x.onclick = () => { closeSheet(); if (FRAMED) openGuide(false); else { demo.stop(); showSetup(); } }; accRow.append(x); }
   const g = el('button', 'btn', '設定說明'); g.onclick = () => openGuide(false); accRow.append(g);
   acc.append(accRow); b.append(acc);
-  b.append(el('p', 'about', '歌詞來自 LRCLIB 社群資料庫；同步時間由社群提供，個別歌曲可能略有誤差，可用「歌詞時間微調」校正。點任一句歌詞可以跳到那個位置。'));
+  b.append(el('p', 'about', '支援優先透過自建代理查詢第三方歌詞庫（Musixmatch／網易雲音樂／QQ 音樂），查無時自動退回 LRCLIB（已強化精準比對）。並內建 iOS 鎖屏防短暫閃退機制。點任一句歌詞可跳到該位置。'));
   openSheet(b);
 }
 function openSheet(node) { $('#sheetBody').replaceChildren(node); app.classList.add('sheet-open'); $('#sheet').scrollTop = 0; }
@@ -1408,7 +1636,7 @@ const DEMO_LRC = `[00:00.60]詞：Lumen　曲：Lumen
 const demo = {
   active: false,
   start() {
-    this.active = true; clearTimeout(pollTimer);
+    this.active = true; clearTimeout(pollTimer); resetEmptyGrace();
     $('#badge').hidden = false; app.classList.add('demo-on');
     $('#badgeBtn').textContent = FRAMED ? '部署說明' : '連接 Spotify';
     pb.reset();
@@ -1520,7 +1748,11 @@ async function boot() {
   if (auth?.rt) { enterPlayer(); return; }
   showSetup();
 }
-window.Lumen = { pb, LV, demo, prefs, pairing, seekTo, parseLRC, buildModel, tokenize, cleanTitle, scoreRec, looksSimplified };
+window.Lumen = {
+  pb, LV, demo, prefs, pairing, seekTo, parseLRC, buildModel, tokenize,
+  cleanTitle, scoreRec, looksSimplified, trackSig, findLyrics,
+  handleEmptyPlayback, resetEmptyGrace, nextDelay, isValidPlayback,
+};
 boot();
 })();
 </script>

@@ -1,0 +1,11 @@
+name = "lumen-lyrics-proxy"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Optional: restrict browser origins (comma-separated) or "*" for any origin
+ALLOWED_ORIGINS = "https://kiristar.github.io"
+
+# Optional secrets (configure via `wrangler secret put <NAME>` or Cloudflare Dashboard):
+# MUSIXMATCH_API_KEY = ""   # Official Musixmatch Pro API key (enables exact ISRC lookup)
+# ACCESS_KEY = ""           # Optional shared key checked via `X-Lumen-Key` header or `?key=` query

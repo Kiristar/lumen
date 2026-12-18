@@ -1,0 +1,11 @@
+# macOS
+.DS_Store
+
+# Node & Cloudflare Wrangler
+node_modules/
+.wrangler/
+.dev.vars
+.env
+.env.*
+*.log
+npm-debug.log*
